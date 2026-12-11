@@ -24,7 +24,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          mkdir -p analysis /tmp/rel/x
+          mkdir -p analysis /tmp/rel
           OUT="$PWD/analysis/report-$TAG.txt"
           : > "$OUT"
           log() { echo "$@" | tee -a "$OUT"; }
@@ -32,33 +32,32 @@ jobs:
           cd /tmp/rel
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir . 2>&1 | tee -a "$OUT" || true
 
-          log "== Assets =="
-          ls -la . 2>&1 | tee -a "$OUT"
-          sha256sum -- * 2>/dev/null | tee -a "$OUT" || true
+          BT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          AAPT="$BT/aapt2"
+          log "build-tools: ${BT:-not found}"
 
           for z in *.zip; do
             [ -f "$z" ] || continue
-            log "== zip listing: $z =="
-            unzip -l "$z" 2>&1 | tee -a "$OUT" || true
-            # Extrae sin contrasena; si esta protegido simplemente falla y queda en el reporte.
-            unzip -o -q -P '' "$z" -d x 2>&1 | tee -a "$OUT" || true
+            log "== File: $z ($(stat -c %s "$z") bytes) =="
+            sha256sum "$z" | tee -a "$OUT"
+
+            # El .zip es un APK renombrado: copia con extension .apk solo para leerlo.
+            cp "$z" /tmp/rel/inspect.apk
+
+            log "== Manifest summary (aapt2 dump badging) =="
+            "$AAPT" dump badging /tmp/rel/inspect.apk 2>&1 \
+              | grep -E "^(package:|sdkVersion|targetSdkVersion|application-label|launchable-activity|native-code|uses-permission:)" \
+              | tee -a "$OUT" || true
+
+            log "== Signing certificate =="
+            "$BT/apksigner" verify --verbose --print-certs /tmp/rel/inspect.apk 2>&1 | head -25 | tee -a "$OUT" || true
+
+            log "== Top-level layout (entries per folder) =="
+            unzip -Z1 "$z" | awk -F/ '{ if (NF>1) c[$1"/"]++; else c[$1]++ } END { for (k in c) print c[k], k }' | sort -rn | head -40 | tee -a "$OUT"
+
+            log "== Non-resource entries (lib, assets, META-INF, root files) =="
+            unzip -Z1 "$z" | grep -vE '^res/' | head -250 | tee -a "$OUT"
           done
-
-          AAPT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
-          log "aapt2: ${AAPT:-not found}"
-
-          find . -type f \( -iname '*.apk' -o -iname '*.xapk' -o -iname '*.apks' -o -iname '*.apkm' \) | while read -r f; do
-            log "== APK-like file: $f ($(stat -c %s "$f") bytes) =="
-            sha256sum "$f" | tee -a "$OUT"
-            if [ -n "$AAPT" ] && [[ "$f" == *.apk ]]; then
-              "$AAPT" dump badging "$f" 2>&1 \
-                | grep -E "^(package:|sdkVersion|targetSdkVersion|application-label:|launchable-activity|uses-permission)" \
-                | tee -a "$OUT" || true
-            fi
-          done
-
-          log "== Files extracted from zip =="
-          find x -type f | head -200 | tee -a "$OUT"
 
       - name: Commit report
         run: |
