@@ -1,0 +1,69 @@
+name: Inspect release (read-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to inspect
+        required: true
+        default: No-key
+
+permissions:
+  contents: write
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download and inspect (static only, nothing is executed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p analysis /tmp/rel/x
+          OUT="$PWD/analysis/report-$TAG.txt"
+          : > "$OUT"
+          log() { echo "$@" | tee -a "$OUT"; }
+
+          cd /tmp/rel
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir . 2>&1 | tee -a "$OUT" || true
+
+          log "== Assets =="
+          ls -la . 2>&1 | tee -a "$OUT"
+          sha256sum -- * 2>/dev/null | tee -a "$OUT" || true
+
+          for z in *.zip; do
+            [ -f "$z" ] || continue
+            log "== zip listing: $z =="
+            unzip -l "$z" 2>&1 | tee -a "$OUT" || true
+            # Extrae sin contrasena; si esta protegido simplemente falla y queda en el reporte.
+            unzip -o -q -P '' "$z" -d x 2>&1 | tee -a "$OUT" || true
+          done
+
+          AAPT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
+          log "aapt2: ${AAPT:-not found}"
+
+          find . -type f \( -iname '*.apk' -o -iname '*.xapk' -o -iname '*.apks' -o -iname '*.apkm' \) | while read -r f; do
+            log "== APK-like file: $f ($(stat -c %s "$f") bytes) =="
+            sha256sum "$f" | tee -a "$OUT"
+            if [ -n "$AAPT" ] && [[ "$f" == *.apk ]]; then
+              "$AAPT" dump badging "$f" 2>&1 \
+                | grep -E "^(package:|sdkVersion|targetSdkVersion|application-label:|launchable-activity|uses-permission)" \
+                | tee -a "$OUT" || true
+            fi
+          done
+
+          log "== Files extracted from zip =="
+          find x -type f | head -200 | tee -a "$OUT"
+
+      - name: Commit report
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add analysis
+          git commit -m "Reporte de inspeccion del release" || echo "nothing to commit"
+          git push
